@@ -12,11 +12,11 @@ database "Database" as DB
 == Step 1: see the free slots (FR-02) ==
 
 Patient -> Route : GET /doctors/{id}/slots?date=...
-Route -> Service : listFreeSlots(doctorId, date)
+Route -> Service : freeSlots(doctorId, date)
 Service -> Clock : now()
 Clock --> Service : now
-Service -> Repo : findOccupiedStarts(doctorId, date)
-Service -> Repo : findBlockedPeriods(doctorId, date)
+Service -> Repo : occupiedStarts(doctorId, date)
+Service -> Repo : blockedPeriods(doctorId, date)
 Repo -> DB : SELECT booked slots and blocked periods for that day
 DB --> Repo : rows
 Repo --> Service : occupied[], blocked[]
@@ -25,34 +25,17 @@ Route --> Patient : list of slots
 
 == Step 2: book the chosen slot (FR-03) ==
 
-Patient -> Route : POST /appointments {doctorId, start}
-Route -> Service : book(BookingCommand: patientId, doctorId, start, actorRole)
+Patient -> Route : POST /appointments {doctorId, patientId, start, actorRole}
+Route -> Service : book(BookingCommand)
 Service -> Clock : now()
 Clock --> Service : now
 
-Service -> Repo : countFutureBooked(patientId, now)
-Repo -> DB : SELECT COUNT(*) WHERE status=BOOKED AND start>now
-DB --> Repo : count
-Repo --> Service : futureCount
-break futureCount >= 2 -> FR-05
-  Service --> Route : Error "maximum of 2 future appointments"
-  Route --> Patient : 409 + explanation
-end
-
-Service -> Repo : findOverlappingForPatient(patientId, start, start+20min)
-Repo --> Service : overlaps[]
-break overlaps not empty -> FR-17
-  Service --> Route : Error "you already have an appointment at this time"
-  Route --> Patient : 409 + explanation
-end
-
-opt actorRole == PATIENT (FR-09)
-  Service -> Repo : countNoShows(patientId, now - 90 days)
-  Repo --> Service : noShows
-  break noShows >= 3 -> FR-09
-    Service --> Route : Error "please call reception"
-    Route --> Patient : 403 + explanation
-  end
+Service -> Repo : blockedPeriods(doctorId, start)
+Repo --> Service : blocked[]
+Service -> Service : validate 20-min grid, Mon-Fri, 08:00-16:00, future, not blocked
+break invalid or blocked -> FR-02
+  Service --> Route : Error "slot not available"
+  Route --> Patient : 422 + explanation
 end
 
 Service -> Repo : findByDoctorAndStart(doctorId, start)
@@ -62,7 +45,32 @@ break existing status = BOOKED -> FR-04
   Route --> Patient : 409 + explanation
 end
 
-Service -> Repo : save(Appointment BOOKED) in one transaction
+Service -> Repo : countFutureBooked(patientId, now)
+Repo -> DB : SELECT COUNT(*) WHERE status=BOOKED AND start>now
+DB --> Repo : count
+Repo --> Service : futureCount
+break futureCount >= 2 -> FR-05
+  Service --> Route : Error "maximum of 2 future appointments"
+  Route --> Patient : 422 + explanation
+end
+
+Service -> Repo : patientHasOverlap(patientId, start, start+20min)
+Repo --> Service : overlapping?
+break overlap -> FR-17
+  Service --> Route : Error "you already have an appointment at this time"
+  Route --> Patient : 409 + explanation
+end
+
+opt actorRole == PATIENT (FR-09)
+  Service -> Repo : countNoShowsSince(patientId, now - 90 days)
+  Repo --> Service : noShows
+  break noShows >= 3 -> FR-09
+    Service --> Route : Error "please call reception"
+    Route --> Patient : 403 + explanation
+  end
+end
+
+Service -> Repo : save(Appointment BOOKED)
 Repo -> DB : INSERT with UNIQUE(doctorId, start) where BOOKED
 DB --> Repo : inserted row
 break UNIQUE violation (concurrent booking) -> FR-04
