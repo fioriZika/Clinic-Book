@@ -10,6 +10,8 @@ use DateTimeImmutable;
 
 interface AppointmentRepository
 {
+    public function findById(int $appointmentId): ?Appointment;
+
     public function findByDoctorAndStart(int $doctorId, DateTimeImmutable $start): ?Appointment;
 
     /**
@@ -29,4 +31,14 @@ interface AppointmentRepository
     public function countNoShowsSince(int $patientId, DateTimeImmutable $since): int;
 
     public function save(Appointment $appointment): Appointment;
+
+    /**
+     * Cancels a BOOKED appointment using a conditional update to avoid racing with other status changes.
+     */
+    public function cancelBooked(int $appointmentId): ?Appointment;
+
+    /**
+     * @return Appointment[]
+     */
+    public function listForDemonstration(): array;
 }

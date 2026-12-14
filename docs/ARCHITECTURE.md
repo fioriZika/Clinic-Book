@@ -270,3 +270,81 @@ The suite is green: the domain depends on no other layer, and the service does n
 - FR-16 reschedule: modelled in the Week 6 diagrams; not routed yet because it is a Could requirement.
 - Login, password hashing and real role checks (NFR-03) — Week 14.
 - HTML interface — the JSON API is enough for the Week 7 checkpoint.
+
+
+## 10. FR-06 cancellation (Fioralba Zika) — request flow
+
+This slice adds appointment cancellation (FR-06, US-08, US-09) on top of the existing layered Slim application.
+
+**Request flow (layers):**
+1. **Presentation (`src/Http/CancellationController.php`)** receives `GET /appointments/cancel` (demo page) or `POST /appointments/{appointmentId}/cancel` (actual cancellation action). It reads the selected demo actor and CSRF token, validates the request shape, and delegates to the service. It never decides permissions itself; it only translates HTTP input to a `CancellationCommand` and maps `CancellationRefused` to a user-visible message/redirect.
+2. **Application (`src/Service/CancellationService.php`, `CancellationCommand.php`)** contains the FR-06 rules. It loads the appointment, checks status/time/ownership/role using the injected `Clock`, and asks the repository to perform a conditional cancellation update.
+3. **Domain (`src/Domain/*`)** holds `Appointment`, `AppointmentStatus`, `Role`, `ClinicTime`, and `CancellationRefused` (reason + message). Domain has no HTTP/DB/Session code.
+4. **Infrastructure (`src/Repository/Sqlite/SqliteAppointmentRepository.php`)** reads/writes SQLite. `cancelBooked()` performs a conditional `UPDATE ... WHERE id=? AND status='BOOKED'` inside a transaction and returns the fresh row only when the BOOKED row was actually changed.
+
+**Responsibilities / dependencies:**
+- Controller -> `CancellationService` + `AppointmentRepository` (read-only listing for the demo page).
+- Service -> `AppointmentRepository` interface + `Clock` interface + Domain.
+- Repository implements the interface; SQLite details stay in infrastructure.
+- `public/index.php` is the composition root. For **normal application operation** it wires `SystemClock` (real clock) for both booking and cancellation. The fixed clock is enabled only when `DEMO_NOW` is explicitly set (local deterministic demo/testing aid).
+
+**Time / permission / persistence decisions:**
+- Time is compared in `Europe/Tirane` using `DateTimeImmutable` values; the service uses an injected `Clock` (`SystemClock` in normal operation; `FixedClock` in tests or when `DEMO_NOW` is explicitly configured). Reference demo "now" for seeded fixtures is `2030-01-07 09:00:00 Europe/Tirane`.
+- Patient may cancel only own appointment, only when `now <= start - 24 hours` (exactly 24 hours allowed). Receptionist may cancel any future BOOKED appointment even inside 24 hours. Cancellation at/after start is refused.
+- The acting user is derived server-side from a fixed demo identity selection (session-protected POST with CSRF token). This is **local demo identity only**, not production authentication (NFR-03 remains future work). No patient id/role from the browser is trusted as permission proof.
+- Persistence is safe against races via conditional update (`WHERE status='BOOKED'`); if the row changed concurrently, service re-reads and returns the correct refusal. Successful cancellation stores status `CANCELLED` and keeps the record (audit/history).
+
+**Traceability:**
+| Requirement/story | Implementation / evidence |
+| --- | --- |
+| FR-06 / US-08 patient cancels own appointment >=24h | `CancellationService` ownership + 24h rule; tests `test_patient_cancellation_more_than_24_hours_before_start_succeeds`, `test_patient_cancellation_exactly_24_hours_before_start_succeeds` |
+| FR-06 / US-09 receptionist cancels, including <24h | `CancellationService` receptionist branch; test `test_receptionist_cancellation_inside_24_hours_succeeds` |
+| Refuse <24h for patient | test `test_patient_cancellation_less_than_24_hours_before_start_is_refused` |
+| Refuse other patient's appointment / unauthorised role | tests `test_patient_cannot_cancel_another_patients_appointment`, `test_unauthorised_role_is_refused` |
+| Refuse at/after start | test `test_appointment_at_or_before_start_cannot_be_cancelled` |
+| Missing/already cancelled handled | test `test_missing_and_already_cancelled_appointments_are_handled_correctly` |
+| Success persists CANCELLED; failures preserve record | test `test_success_persists_cancelled_and_failure_preserves_previous_record` + conditional repo update |
+| Cancelled slot becomes bookable again (integration) | `tests/CancellationBookingIntegrationTest.php::test_cancelled_slot_can_be_booked_again_using_booking_service` |
+| Cancelled appointment no longer counts toward future-booked limit (integration) | `tests/CancellationBookingIntegrationTest.php::test_cancelled_appointment_no_longer_counts_towards_future_limit` |
+
+**Integration contract (for teammates' features):**
+- Cancelled appointments are never counted as occupying/freeing conflicts except by status: availability and future-limit queries must filter on `status = 'BOOKED'` and `start_at > now` (already true in existing booking queries). A cancelled row remains stored but does not count toward the 2-future-appointment limit and does not occupy a slot.
+- The integration tests exercise the existing `BookingService` + SQLite repositories after `CancellationService` cancellation.
+- No booking/registration/schedule/report feature was implemented here; only the cancellation contract is documented and integration-tested.
+
+**Assumptions / limitations:**
+- Demo identity selector is a temporary local mechanism; real login/roles are out of scope (Week 14 / NFR-03).
+- "Exactly 24 hours before start" is allowed (documented assumption, per team rule in requirements notes).
+- Timezone is Europe/Tirane; comparisons use timezone-aware DateTimeImmutable.
+- Cancelled records are retained (not deleted).
+- No email/SMS notification side effects.
+- Demo fixtures are deterministic; use explicit `DEMO_NOW=2030-01-07 09:00:00` only for local demo/manual testing.
+
+## 11. How to run FR-06 cancellation demo
+
+```bash
+composer install
+php -dextension=pdo_sqlite -dextension=sqlite3 bin/setup.php --fresh
+# Normal operation (real clock): do not set DEMO_NOW.
+# Deterministic local demo only:
+#   Windows PowerShell: $env:DEMO_NOW='2030-01-07 09:00:00'
+#   bash: DEMO_NOW='2030-01-07 09:00:00'
+php -dextension=pdo_sqlite -dextension=sqlite3 -S 127.0.0.1:8080 -t public
+```
+
+Open: `http://127.0.0.1:8080/appointments/cancel`
+
+**Demo script (checkpoint, deterministic):** start server with `DEMO_NOW=2030-01-07 09:00:00`.
+1. Select **Patient 1 (Elira Hoxha)**. Click Cancel on appointment **#1** (>24h, 2030-01-09 10:00). Expect green success and status becomes CANCELLED.
+2. As Patient 1, click Cancel on **#2** (exactly 24h, 2030-01-08 09:00). Expect success (boundary allowed).
+3. As Patient 1, click Cancel on **#3** (<24h, 2030-01-07 12:00). Expect refusal: "please contact reception to cancel this appointment".
+4. Switch actor to **Receptionist (demo)**. Cancel **#3**. Expect success (receptionist can cancel inside 24h).
+5. Switch to **Patient 1**. Try to cancel **#4** (belongs to Patient 2). Expect refusal: "you cannot cancel this appointment".
+6. Try to cancel **#5** (already cancelled). Expect refusal: "this appointment is already cancelled".
+
+**Actual POST route (used by the form):** `POST /appointments/{appointmentId}/cancel` with fields `appointment_id`, `actor`, `csrf_token`.
+
+**Tests:**
+```bash
+php -dextension=pdo_sqlite -dextension=sqlite3 vendor/bin/phpunit --testdox
+```

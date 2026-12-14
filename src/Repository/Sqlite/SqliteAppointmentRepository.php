@@ -22,6 +22,15 @@ final class SqliteAppointmentRepository implements AppointmentRepository
     {
     }
 
+    public function findById(int $appointmentId): ?Appointment
+    {
+        $statement = $this->pdo->prepare('SELECT * FROM appointments WHERE id = ? LIMIT 1');
+        $statement->execute([$appointmentId]);
+        $row = $statement->fetch();
+
+        return $row === false ? null : $this->hydrate($row);
+    }
+
     public function findByDoctorAndStart(int $doctorId, DateTimeImmutable $start): ?Appointment
     {
         $statement = $this->pdo->prepare(
@@ -148,6 +157,50 @@ final class SqliteAppointmentRepository implements AppointmentRepository
             $appointment->end,
             $appointment->status,
         );
+    }
+
+    public function cancelBooked(int $appointmentId): ?Appointment
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $statement = $this->pdo->prepare(
+                'UPDATE appointments SET status = ? WHERE id = ? AND status = ?'
+            );
+            $statement->execute([
+                AppointmentStatus::CANCELLED->value,
+                $appointmentId,
+                AppointmentStatus::BOOKED->value,
+            ]);
+
+            $updated = $statement->rowCount() > 0;
+            $appointment = $this->findById($appointmentId);
+            $this->pdo->commit();
+        } catch (\Throwable $exception) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $exception;
+        }
+
+        if (!$updated) {
+            return null;
+        }
+
+        return $appointment;
+    }
+
+    public function listForDemonstration(): array
+    {
+        $statement = $this->pdo->query(
+            'SELECT * FROM appointments ORDER BY start_at, id'
+        );
+
+        $appointments = [];
+        foreach ($statement === false ? [] : $statement->fetchAll() as $row) {
+            $appointments[] = $this->hydrate($row);
+        }
+
+        return $appointments;
     }
 
     private function hydrate(array $row): Appointment
