@@ -7,7 +7,9 @@ use App\Http\AppBuilder;
 use App\Repository\Sqlite\SqliteAppointmentRepository;
 use App\Repository\Sqlite\SqliteDoctorRepository;
 use App\Repository\Sqlite\SqlitePatientRepository;
+use App\Service\BookingAuditListener;
 use App\Service\BookingService;
+use App\Service\RepeatNoShowPolicy;
 use App\Service\SystemClock;
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -28,11 +30,25 @@ $pdo = new PDO('sqlite:' . $database, null, null, [
     PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
 ]);
 
+$appointments = new SqliteAppointmentRepository($pdo);
+
 $booking = new BookingService(
-    new SqliteAppointmentRepository($pdo),
+    $appointments,
     new SqliteDoctorRepository($pdo),
     new SqlitePatientRepository($pdo),
     new SystemClock(),
+    new RepeatNoShowPolicy($appointments),
 );
+
+// Observer: log every successful booking. No other layer changes.
+$booking->attach(new BookingAuditListener(
+    static function (string $line) use ($database): void {
+        file_put_contents(
+            dirname($database) . '/bookings.log',
+            date(DATE_ATOM) . ' ' . $line . PHP_EOL,
+            FILE_APPEND,
+        );
+    },
+));
 
 AppBuilder::create($booking)->run();

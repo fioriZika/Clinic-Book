@@ -1,5 +1,6 @@
 /vendor/
 /var/*.sqlite
 /var/*.sqlite-journal
+/var/*.log
 /.phpunit.cache/
 .DS_Store
