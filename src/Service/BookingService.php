@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace App\Service;
 
 use App\Domain\Appointment;
+use App\Domain\AppointmentBookedListener;
 use App\Domain\AppointmentStatus;
 use App\Domain\BookingRefused;
 use App\Domain\ClinicTime;
+use App\Domain\NoShowPolicy;
 use App\Domain\Role;
 use App\Domain\TimeSlot;
 use App\Repository\AppointmentRepository;
@@ -17,12 +19,28 @@ use DateTimeImmutable;
 
 final class BookingService
 {
+    /** @var list<AppointmentBookedListener> */
+    private array $listeners = [];
+
     public function __construct(
         private readonly AppointmentRepository $appointments,
         private readonly DoctorRepository $doctors,
         private readonly PatientRepository $patients,
         private readonly Clock $clock,
+        private readonly NoShowPolicy $noShowPolicy,
     ) {
+    }
+
+    public function attach(AppointmentBookedListener $listener): void
+    {
+        $this->listeners[] = $listener;
+    }
+
+    private function notify(Appointment $appointment): void
+    {
+        foreach ($this->listeners as $listener) {
+            $listener->appointmentBooked($appointment);
+        }
     }
 
     /**
@@ -108,12 +126,12 @@ final class BookingService
 
         if (
             $command->actorRole === Role::PATIENT
-            && $this->appointments->countNoShowsSince($command->patientId, $now->modify('-90 days')) >= 3
+            && $this->noShowPolicy->blocksOnlineBooking($command->patientId, $now)
         ) {
             throw BookingRefused::noShowRestriction();
         }
 
-        return $this->appointments->save(
+        $saved = $this->appointments->save(
             new Appointment(
                 null,
                 $command->doctorId,
@@ -123,6 +141,10 @@ final class BookingService
                 AppointmentStatus::BOOKED,
             ),
         );
+
+        $this->notify($saved);
+
+        return $saved;
     }
 
     private function isBookableSlot(int $doctorId, TimeSlot $slot, DateTimeImmutable $now): bool

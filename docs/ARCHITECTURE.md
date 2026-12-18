@@ -1,7 +1,7 @@
 # Architecture — ClinicBook
 
 **Author:** Dajana Bardhi  
-**Week 7 deliverable:** architecture, Slim skeleton and an architecture test for the availability and booking part.
+**Week 7 deliverable:** architecture, Slim skeleton, two design patterns and tests for the availability and booking part.
 
 **Scope of this slice:** FR-02, FR-03, FR-04 and FR-05 (Must); FR-09 and FR-17 (Should) are enforced by the service; FR-16 (Could) is modelled but not routed yet. Cancellation, the doctor's daily schedule, attendance, reminders and reports belong to other team members and are outside this slice.
 
@@ -28,7 +28,7 @@ The system combines three of the patterns from the lecture:
 - **MVC on the web** — Slim routes and controllers are the Controller, the domain plus `BookingService` is the Model, and JSON is the View.
 - **Repository** — the domain and service see `AppointmentRepository`, `DoctorRepository` and `PatientRepository`; SQLite is only one implementation.
 
-Client–server and pipe-and-filter are not used: one clinic runs on one server, and booking is an interactive transaction rather than a data-processing pipeline.
+Client–server and pipe-and-filter are not used: one clinic runs on one server, and booking is an interactive transaction rather than a data-processing pipeline. The Week 7 design patterns (Strategy and Observer) are described separately in §6.
 
 ```mermaid
 flowchart TB
@@ -104,12 +104,18 @@ bin/setup.php                    creates and seeds the SQLite database
 database/schema.sql              tables, indexes and the FR-04 unique index
 src/
 ├── Http/                        AppBuilder, controllers, JSON helper
-├── Service/                     BookingService, BookingCommand, Clock
-├── Domain/                      Appointment, TimeSlot, Doctor, Patient, Role, ...
+├── Service/                     BookingService, Clock, RepeatNoShowPolicy,
+│                                BookingAuditListener, BookingCommand
+├── Domain/                      Appointment, TimeSlot, Doctor, Patient, Role,
+│                                AppointmentBookedListener, NoShowPolicy, ...
 └── Repository/                  interfaces
+    ├── InMemory/                test implementations
     └── Sqlite/                  SQLite implementations
-tests/ArchitectureTest.php       layer test
+tests/
+├── ArchitectureTest.php         layer test
+└── BookingServiceTest.php       FR-02..FR-05, FR-09, FR-17 + observer spy
 var/clinic.sqlite                local database (not committed)
+var/bookings.log                 audit log written by the Observer (not committed)
 ```
 
 ### 4.4 Physical view
@@ -177,7 +183,26 @@ The use case diagram is [models/use-case.svg](models/use-case.svg).
 
 **Alternatives:** Twig templates now (more work before the booking rules are proven), or a full SPA (out of scope).
 
-## 6. Routes
+## 6. Design patterns
+
+Week 7 asks for **at least two patterns where they help**; the course hint for ClinicBook is Strategy + Observer. Both are small here and sit behind interfaces, so the booking rules stay unchanged.
+
+| Pattern | Problem it solves here | Where it is | Trade-off |
+| --- | --- | --- | --- |
+| **Strategy** — `NoShowPolicy` | FR-09 is a rule that may change (e.g. the 90-day window) and receptionists must be able to override it. | `src/Domain/NoShowPolicy.php` (interface, operations only), `src/Service/RepeatNoShowPolicy.php` (the current rule), used by `BookingService::book()`. | The rule can be swapped without editing the service; the cost is one extra interface and class. |
+| **Observer** — `AppointmentBookedListener` | After a booking, other parts may need to react (audit log now, reminders later) without `BookingService` knowing them. | `src/Domain/AppointmentBookedListener.php`, `BookingService::attach()` / `notify()`, concrete `BookingAuditListener` wired in `public/index.php`. | New listeners can be added freely; notifications are synchronous, so order matters if one listener depends on another. |
+
+```php
+// public/index.php — composition root wires both patterns in one place
+$booking = new BookingService($appointments, $doctors, $patients, new SystemClock(),
+    new RepeatNoShowPolicy($appointments));   // Strategy
+
+$booking->attach(new BookingAuditListener($writeLine)); // Observer
+```
+
+We did **not** add Façade, Decorator or Iterator just to collect patterns (Week 7: "use a pattern where it helps"): `BookingService` is already the single door for the controllers, the audit log is added as an observer rather than by wrapping a repository, and PHP's built-in `foreach` handles collection traversal.
+
+## 7. Routes
 
 The skeleton has two routes; both call `BookingService`.
 
@@ -216,7 +241,7 @@ Content-Type: application/json
 
 `actorRole` is `patient` or `receptionist`. A receptionist may book for a patient with three recent no-shows; a patient booking online is refused with `please call reception`.
 
-## 7. Traceability
+## 8. Traceability
 
 | Requirement | Code |
 | --- | --- |
@@ -224,13 +249,14 @@ Content-Type: application/json
 | FR-03 — book | `BookingService::book()`, `AppointmentController` |
 | FR-04 — no double booking | `findByDoctorAndStart()`, `ux_appointment_booked_slot`, `BookingRefused::slotTaken()` |
 | FR-05 — max 2 future | `AppointmentRepository::countFutureBooked()` |
-| FR-09 — no-show rule | `AppointmentRepository::countNoShowsSince()`, `Role::PATIENT` check |
+| FR-09 — no-show rule | `AppointmentRepository::countNoShowsSince()`, `RepeatNoShowPolicy`, `Role::PATIENT` check |
 | FR-17 — no overlap | `AppointmentRepository::patientHasOverlap()` |
 | NFR-01 — efficiency | day-range queries, `ix_appointment_doctor_day`, `ix_appointment_patient` |
 | NFR-02 — usability | one `POST /appointments` request for the whole booking |
-| NFR-04 — organisational | PSR-4, PHPUnit, `tests/ArchitectureTest.php` |
+| NFR-04 — organisational | PSR-4, PHPUnit, `tests/ArchitectureTest.php`, `tests/BookingServiceTest.php` |
+| Patterns (Week 7) | `NoShowPolicy` (Strategy), `AppointmentBookedListener` (Observer) — see §6 |
 
-## 8. Running and testing
+## 9. Running and testing
 
 ```bash
 composer install
@@ -255,15 +281,15 @@ curl -X POST http://127.0.0.1:8080/appointments \
   -d '{"doctorId":1,"patientId":2,"start":"2030-01-07T10:00:00+01:00","actorRole":"patient"}'
 ```
 
-Architecture test:
+Tests:
 
 ```bash
 vendor/bin/phpunit
 ```
 
-The suite is green: the domain depends on no other layer, and the service does not depend on the web layer.
+The suite is green (6 tests): the domain depends on no other layer, the service does not depend on the web layer, the booking rules pass with an in-memory repository and a fixed clock, and a spy proves the Observer fires after a booking.
 
-## 9. What is intentionally not in this slice
+## 10. What is intentionally not in this slice
 
 - FR-06 cancellation, FR-07 doctor schedule, FR-08 attendance and FR-12 reports — other team members' features.
 - FR-10 blocking periods: the table and the slot filter already support it, but there is no admin route yet.
